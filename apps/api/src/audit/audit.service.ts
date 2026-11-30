@@ -4,6 +4,7 @@ import { DataSource, EntityManager } from 'typeorm';
 import type { AuditEntry, AuditKind, AuditPage, AuditSource } from '@order-tracking/shared';
 import { AuditLog } from '../database/entities';
 import { searchText } from '../common/text';
+import { noteAudit } from '../security/audit';
 import type { AuditContext } from './audit-context';
 import type { AuditSearchDto } from './dto';
 
@@ -62,6 +63,7 @@ export class AuditService {
       details: (r.details ?? null) as object | null,
     }));
     await (em ?? this.ds.manager).insert(AuditLog, rows);
+    this.noteK2Audit(ctx, list);
     // Дублюємо в лог пода (лише серверні дії, без кліків): видно в kubectl logs / Elastic навіть без БД.
     for (const row of rows)
       if (row.source === 'api')
@@ -73,6 +75,30 @@ export class AuditService {
           row.summary,
         );
   }
+
+  /**
+   * Та сама дія — у подію журналу К-2 цього запиту (`k2.audit` → SIEM): `event.action` = `gov-purchase.<дія>`
+   * (`contract.update`, `delivery.create`, `pool.allocate`, `contract.stage`…), у `k2.audit.details` — опис людською
+   * мовою, сутність і подробиці з `audit_log` (знімки «до/після», повний знімок видаленого). Кілька записів одного
+   * запиту (договір з нерозподіленого: `contract.create` + `pool.allocate`) — дія першого, решта в `related`.
+   * Кліки з браузера (`source: 'ui'`) і невдалі спроби (`request.failed` — у події вже є статус, тіло й причина) —
+   * ні.
+   */
+  private noteK2Audit(ctx: AuditContext, list: AuditRecord[]): void {
+    const req = ctx.request;
+    if (!req) return;
+    const own = list.filter((r) => (r.source ?? 'api') === 'api' && r.action !== 'request.failed');
+    if (!own.length) return;
+    const noted = (this.noted.get(req) ?? []).concat(own);
+    this.noted.set(req, noted);
+    const [first, ...rest] = noted;
+    noteAudit(req, {
+      action: first!.action,
+      details: { ...k2Details(first!), ...(rest.length ? { related: rest.map((r) => ({ action: r.action, ...k2Details(r) })) } : {}) },
+    });
+  }
+
+  private readonly noted = new WeakMap<object, AuditRecord[]>();
 
   /** Запис, що не має зірвати основну дію (завантаження файлу, невдала спроба): помилку лише логуємо. */
   async recordSafe(ctx: AuditContext, r: AuditRecord): Promise<void> {
@@ -101,6 +127,17 @@ export class AuditService {
       .getManyAndCount();
     return { entries: rows.map(view), total, page, pageSize };
   }
+}
+
+/** Подробиці запису `audit_log` для `k2.audit.details` (бібліотека маскує секрети й обрізає до 16 КБ). */
+function k2Details(r: AuditRecord): Record<string, unknown> {
+  return {
+    summary: r.summary,
+    ...(r.entityType ? { entity: { type: r.entityType, id: r.entityId ?? null } } : {}),
+    ...(r.contractId ? { contractId: r.contractId } : {}),
+    ...(r.success === false ? { success: false } : {}),
+    ...(r.details !== undefined && r.details !== null ? { data: r.details } : {}),
+  };
 }
 
 function view(a: AuditLog): AuditEntry {

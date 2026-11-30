@@ -11,6 +11,11 @@ export interface AuditContext {
   userAgent: string | null;
   tabId: string | null;
   traceId: string | null;
+  /**
+   * Запит, з якого контекст (не перелічується — у JSON і порівняння не потрапляє): AuditService додає дію з
+   * подробицями до події журналу К-2 цього запиту (`noteAudit`, security/audit.ts).
+   */
+  readonly request?: SessionRequest;
 }
 
 /** Користувач діючої сесії; null — не увійшов або вхід прострочено. */
@@ -32,7 +37,7 @@ export function currentTraceId(): string | null {
 
 export function auditContext(req: SessionRequest, tabId?: unknown): AuditContext {
   const user = currentUser(req);
-  return {
+  const ctx: AuditContext = {
     actorId: user?.id ?? null,
     actor: user ? actorName(user) : null,
     // за ingress (trust proxy) — адреса клієнта з X-Forwarded-For
@@ -41,6 +46,7 @@ export function auditContext(req: SessionRequest, tabId?: unknown): AuditContext
     tabId: clip(tabId ?? req.get('x-tab-id'), 64),
     traceId: currentTraceId(),
   };
+  return Object.defineProperty(ctx, 'request', { value: req, enumerable: false });
 }
 
 /** `@Ctx() ctx: AuditContext` у контролері. */
