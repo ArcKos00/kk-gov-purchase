@@ -59,7 +59,7 @@
   анонімно; у шапці — кнопка «Увійти». Створення, редагування, видалення, поставки й недопоставки — лише
   після входу (API без входу відповідає `401`, форми змін ведуть на вхід). Журнал — як і раніше, лише
   адміністратору. `ANONYMOUS_READ=false` — вимкнути анонімний перегляд (усе лише після входу).
-- **Безпековий шаблон К-2** (`@k2/security` 0.3.0 з Nexus, baseline 1): на всіх сторінках — і на вході, і в
+- **Безпековий шаблон К-2** (`@k2/security` 0.7.0 з Nexus, baseline 1): на всіх сторінках — і на вході, і в
   перегляді без входу — водяний знак «Ім'я (логін) · дата час» поверх усього (без людини — «Облік замовлень»,
   так само офлайн; прибраний — повертається), друк — лише попередження «Друк заборонено» (`@media print`, знак
   лишається). Заборони скріншотів немає свідомо — знак робить знімок не анонімним. Політику рахує сервер
@@ -79,6 +79,24 @@
   - вхід, невдалий вхід, вихід; відкриття файлів;
   - кліки по кнопках/посиланнях і переходи між сторінками (значення полів форм не збираються);
   - `audit_log` лише доповнюється (тригер забороняє UPDATE/DELETE); кожен запис має `trace_id`.
+- **Журнал дій К-2 → SIEM** (1.5.0, `@k2/security/audit`, контракт — kk-security-lib `spec/README.md` §10): кожен
+  запит людини до `/api/*`, `/auth/*`, `/k2-security/*` — один рядок ECS JSON у stdout (`event.dataset: k2.audit`,
+  `service.name: gov-purchase`) → Filebeat → `sec-k2audit-*` → Варта. Хто (id, логін, ім'я, ролі realm, префікс
+  SHA-256 id сесії), коли, адреса (за ingress), маршрут і параметри, тіло запиту (паролі, токени, ключі — `***`;
+  файли — лише розмір), тіло відповіді при помилці ≥ 400, причина (`event.reason`) і виняток 5xx зі стеком. Таблицю
+  `audit_log` і сторінку «Журнал» це не замінює — лише дублює слід у спільний SIEM.
+  - адаптер — найпершим у `setup.ts` (`k2Audit()`, `apps/api/src/security/audit.ts`), до CORS, origin-check, сесії
+    й парсерів, тож бачить і відмови брам;
+  - подробиці (`noteAudit`) — сам `AuditService.recordMany`: кожна дія з `audit_log` (`contract.create/update/delete`,
+    `contract.stage`, `contract.file.set/remove`, `contract.shortfall`, `delivery.create/delete`, `pool.create/delete`,
+    `pool.allocate`, `file.download`, `auth.login/logout`) стає `event.action` події, а її опис, сутність і знімки
+    «до/після» (повний знімок видаленого) — `k2.audit.details`; новий запис у журнал — автоматично і в SIEM;
+  - відмови доступу з причиною людською мовою — `AuthGuard` (401 без входу, 403 «немає ролі ADMIN_ROLE»), помилки —
+    `AuditFailuresInterceptor` (4xx — причина з відповіді, 5xx — виняток);
+  - дії сторінки — `POST /k2-security/audit` (брама як у `/k2-security/events`: 403 / 401 / 413 / 400, інакше 204);
+    фронт після входу вмикає `installAudit` (`apps/web/src/Security.tsx`: відкриття сторінок, помилки браузера).
+    Вивантажень у файл засобом застосунку немає, друк заборонено — для нового експорту додати `reportAction('export', …)`;
+  - не пишуться: статика й сторінки SPA, SSE `/api/events`, `/api/health`, кліки `/api/audit/events` (вони в `audit_log`).
 - **Опис API (OpenAPI 3)**: `GET /api/openapi.json` — схема всіх маршрутів API (описи українською, `servers: /`), **без входу** — щоб сервіс «Документація API» стягував її через ingress (`https://purchase.gov.kub.k2.lan/api/openapi.json`). Відкрито лише сам JSON-опис: дані, зміни й журнал — як і раніше (без входу 401/403, `ANONYMOUS_READ` не впливає на опис); Swagger UI не підключено. Будується з контролерів і DTO (`@nestjs/swagger`, `apps/api/src/openapi.ts`); `test/openapi.spec.ts` перевіряє, що кожен маршрут описано.
 - **«Try it out» з «Документації API»** (1.3.0): CORS з credentials рівно для `API_DOCS_ORIGIN` (точний збіг `Origin`, `Vary: Origin`; preflight — `GET, POST, PUT, DELETE`, заголовки `content-type, authorization, x-csrf-token, x-requested-with, x-tab-id`, `max-age` 600), тож людина викликає маршрути зі сторінки опису зі своєю сесією `sid` (кука `SameSite=Lax` не змінена — той самий сайт). Будь-який інший origin CORS не отримує (`apps/api/src/security/api-docs-cors.ts`).
 - **Захист від CSRF — перевірка `Origin`** (1.4.0): кука `sid` — `SameSite=Lax`, а сусіди `*.kub.k2.lan` — той самий сайт, тож без перевірки чужа сторінка могла б надіслати форму чи multipart від імені людини. Тепер кожен запит, що щось змінює (усе, крім `GET`/`HEAD`/`OPTIONS`), на `/api/*` і `/auth/*` проходить, лише якщо `Origin` точно дорівнює origin сервісу (`PUBLIC_URL`, у проді `https://purchase.gov.kub.k2.lan`) або — лише на `/api/*` — точно `API_DOCS_ORIGIN`. Без `Origin` — за `Sec-Fetch-Site`: `same-origin` пропускаємо, інші значення відхиляємо. Без обох заголовків запит пропускаємо, як у Бастіоні: браузер на запис з іншого сайту ставить хоча б один із них, тож це не браузер (curl, сервер-сервер) і кук людини в нього немає. Інакше — `403` з JSON `{ code: 'cross_site', message: 'Запит прийшов з іншого сайту…' }`. Винятки — кроки входу `/auth/login`, `/auth/callback` (перехід від Keycloak). Back-channel logout у застосунку немає, а виклик сервер-сервер іде без цих заголовків. `POST /auth/logout` з «Документації API» тепер `403`. Фронт ходить same-origin, тож для нього нічого не змінилось. Код — `apps/api/src/security/origin-check.ts`, тест — `test/origin-check.spec.ts`.
@@ -96,7 +114,8 @@ apps/api         NestJS: REST API під /api, роздає зібраний ф�
   src/audit      журнал дій: AuditService (записи з сервісів у транзакції), невдалі спроби, кліки з браузера
   src/logging    pino-логер, логер TypeORM
   src/telemetry  OpenTelemetry → Elastic APM (telemetry.ts імпортується в main.ts одразу після env.ts)
-  src/security   безпековий шаблон К-2 (@k2/security): /k2-security/policy, /k2-security/events, заголовки
+  src/security   безпековий шаблон К-2 (@k2/security): /k2-security/policy, /k2-security/events, заголовки;
+                 журнал дій К-2 (audit.ts, k2.audit → SIEM), /k2-security/audit
 apps/web         React + Vite
 packages/shared  TypeScript-типи контракту API, спільні для бекенду і фронту
 packages/k2-styles  git-сабмодуль: теми К-2 (https://github.com/ArcKos00/k2-styles)
@@ -204,6 +223,7 @@ DATABASE_URL=... npm start   # http://localhost:3000
 | POST | `/api/audit/events` | кліки й переходи з браузера |
 | GET | `/k2-security/policy` | політика безпекового шаблону для цієї людини (без входу теж), `no-store` |
 | POST | `/k2-security/events` | події безпеки з браузера: 403 з іншого сайту, 401 без входу, 413 > 64 КБ, 400 не JSON, інакше 204 |
+| POST | `/k2-security/audit` | дії сторінки для журналу дій К-2 (`k2.audit`): ті самі 403 / 401 / 413 / 400, інакше 204 |
 
 Помилки валідації — `422` з `{ errors: { "items.0.quantity": "..." } }`; ключ `_` — загальна помилка.
 

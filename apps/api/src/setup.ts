@@ -10,10 +10,14 @@ import { serveOpenApi } from './openapi';
 import { securityEventsGate, securityHeaders } from './security/security';
 import { apiDocsCors } from './security/api-docs-cors';
 import { originCheck } from './security/origin-check';
+import { k2Audit } from './security/audit';
 
 /** Спільне налаштування для main.ts і тестів. */
 export function setupApp(app: INestApplication) {
   app.useLogger(app.get(Logger));
+  // Журнал дій людей К-2 (k2.audit → SIEM, security/audit.ts) — найпершим: бачить кожен запит (і відмови брам нижче),
+  // копіює тіло до парсерів, пише одну подію після відповіді.
+  app.use(k2Audit());
   // Заголовки безпекового шаблону К-2 (@k2/security) — першими, на всі відповіді, статику фронту теж.
   app.use(securityHeaders);
   // CORS для «Документації API» (API_DOCS_ORIGIN, лише /api/*, /auth/me, /auth/logout) — до статики й сесії:
@@ -56,6 +60,8 @@ export function setupApp(app: INestApplication) {
       }),
     );
   }
-  // POST /k2-security/events: 403 / 401 / 413 (> 64 КБ) / 400 — після сесії, до парсерів тіла Nest.
+  // POST /k2-security/events і /k2-security/audit (дії сторінки для журналу дій): 403 / 401 / 413 (> 64 КБ) / 400 —
+  // після сесії, до парсерів тіла Nest.
   app.use('/k2-security/events', securityEventsGate);
+  app.use('/k2-security/audit', securityEventsGate);
 }

@@ -6,6 +6,7 @@ import { PinoLogger } from 'nestjs-pino';
 import { labelRequest } from '../telemetry/index';
 import { currentUser } from '../audit/audit-context';
 import { config } from '../config';
+import { noteAudit } from '../security/audit';
 import type { SessionRequest } from './session';
 
 const PUBLIC = 'auth:public';
@@ -44,10 +45,17 @@ export class AuthGuard implements CanActivate {
     if (!user) {
       if (config.anonymousRead && this.reflector.getAllAndOverride<boolean>(VIEW, [ctx.getHandler(), ctx.getClass()]))
         return true;
+      noteAudit(req, {
+        reason: config.anonymousRead
+          ? 'Без входу можна лише переглядати; зміни — після входу'
+          : 'Потрібно увійти (перегляд без входу вимкнено, ANONYMOUS_READ=false)',
+      });
       throw new UnauthorizedException('Потрібно увійти');
     }
-    if (this.reflector.getAllAndOverride<boolean>(ADMIN, [ctx.getHandler(), ctx.getClass()]) && !user.admin)
+    if (this.reflector.getAllAndOverride<boolean>(ADMIN, [ctx.getHandler(), ctx.getClass()]) && !user.admin) {
+      noteAudit(req, { reason: `Лише для адміністратора: у людини немає ролі ${config.adminRoles.join(' / ')} у Keycloak` });
       throw new ForbiddenException('Лише для адміністратора');
+    }
     return true;
   }
 }

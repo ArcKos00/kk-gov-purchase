@@ -7,7 +7,9 @@ import { acceptClientEvents, policyResponse, writeSecurityEvent } from '@k2/secu
 import { currentUser } from '../audit/audit-context';
 import { Public } from '../auth/auth.guard';
 import type { SessionRequest } from '../auth/session';
+import { writeAuditEvent } from '@k2/security/audit';
 import { securityEventContext, securityPolicyFor, securityStartupEvents } from './security';
+import { auditClientEvents } from './audit';
 
 /**
  * Два маршрути безпекового шаблону К-2 (`@k2/security`, security.ts) — поза префіксом `/api` (setup.ts), як і
@@ -52,5 +54,21 @@ export class SecurityController implements OnModuleInit {
     const user = currentUser(req);
     if (!user) throw new UnauthorizedException('Потрібно увійти');
     for (const e of acceptClientEvents(req.body, securityEventContext(req, user))) writeSecurityEvent(e);
+  }
+
+  /**
+   * Дії сторінки для журналу дій К-2 (`k2.audit`): відкриття сторінок, вивантаження у файл (`export`), помилки
+   * браузера — те, чого сервер сам не бачить (`installAudit` / `reportAction`, apps/web/src/Security.tsx). Брама та
+   * сама, що й для events (403 / 401 / 413 / 400); тут — ≤ 50 дій (`acceptAuditClientEvents`), по рядку ECS у stdout.
+   */
+  @ApiOperation({ summary: 'Дії сторінки для журналу дій', description: 'Сторінки, вивантаження у файл, помилки браузера → SIEM (k2.audit).' })
+  @ApiResponse({ status: 401, description: 'Потрібно увійти' })
+  @ApiResponse({ status: 403, description: 'Запит з іншого сайту' })
+  @Post('audit')
+  @HttpCode(204)
+  @Header('Cache-Control', 'no-store, private')
+  audit(@Req() req: SessionRequest): void {
+    if (!currentUser(req)) throw new UnauthorizedException('Потрібно увійти');
+    for (const e of auditClientEvents(req, req.body)) writeAuditEvent(e);
   }
 }
