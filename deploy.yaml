@@ -38,7 +38,7 @@
 # (apm-server.infrastructure, без токена — як у решти сервісів кластера).
 #
 # Вкладені файли (скани договорів/накладних) лежать на PVC purchase-uploads-lh (Longhorn, ReadWriteMany,
-# 2 репліки на awsbackup + gpu). HA v2: дві репліки на різних вузлах — застосунок переживає втрату вузла.
+# 2 репліки тому на awsbackup + gpu). Застосунок з 2026-12-07 — одна копія з переїздом (до того дві на різних вузлах).
 # Спільне для подів — у базі (сесії, LISTEN/NOTIFY), файли — на RWX-томі (імена — випадкові UUID).
 # Дані зі старого local-path PVC purchase-uploads переносить скрипт ДО викатки (114-pvc-migrate.sh);
 # старий PVC видаляється руками.
@@ -106,9 +106,10 @@ metadata:
   labels:
     app: purchase
 spec:
-  # Дві репліки на різних вузлах (topologySpreadConstraints нижче): падіння пода чи вузла не зупиняє сервіс.
-  # Міграції TypeORM (migrationsRun) — на старті кожного пода; RollingUpdate піднімає поди по одному.
-  replicas: 2
+  # Одна копія з переїздом (2026-12-07, економія RAM кластера). Дім — awsbackup (мітка home + перевага
+  # вузла); якщо вузол зник, под за 30 с переїжджає на gpu (толерації нижче). Без PodDisruptionBudget:
+  # minAvailable 1 при одній копії блокує drain вузла. Дві копії — replicas: 2 + topologySpread і PDB з git.
+  replicas: 1
   revisionHistoryLimit: 1
   # Скільки новий под має бути Ready, перш ніж старий отримає SIGTERM.
   minReadySeconds: 10
@@ -127,19 +128,19 @@ spec:
     metadata:
       labels:
         app: purchase
+        # descheduler-home повертає под на awsbackup після переїзду
+        k2.arckos.net/home: awsbackup
     spec:
       terminationGracePeriodSeconds: 30
-      # HA v2: репліки — на різних вузлах. DoNotSchedule свідомо (ScheduleAnyway якось поклав обидві на gpu);
-      # pod-template-hash — рахується лише поточний ReplicaSet, тож RollingUpdate (maxSurge 1) не блокується.
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
-          nodeTaintsPolicy: Honor
-          matchLabelKeys: [pod-template-hash]
-          labelSelector:
-            matchLabels:
-              app: purchase
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: kubernetes.io/hostname
+                    operator: In
+                    values: [awsbackup]
       # gpu-вузол (localnvidiamachine) — другий вузол із Longhorn; з вузла, що впав, — геть за 30 с, не 5 хв.
       tolerations:
         - key: k2.arckos.net/gpu
@@ -244,20 +245,6 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
----
-# HA v2: під час drain / оновлення вузла лишається хоча б одна репліка (друга — на іншому вузлі).
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: purchase
-  namespace: ${NAMESPACE}
-  labels:
-    app: purchase
-spec:
-  minAvailable: 1
-  selector:
-    matchLabels:
-      app: purchase
 ---
 apiVersion: v1
 kind: Service
