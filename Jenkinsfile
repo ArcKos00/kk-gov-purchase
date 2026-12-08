@@ -9,4 +9,5 @@ k2App(
   version: '1.0',
   semgrep: 'p/default p/secrets p/dockerfile p/javascript p/typescript p/nodejs',
   semgrepBlock: false,
+  submodules: true,   // packages/k2-styles
 )
